@@ -1,0 +1,97 @@
+{
+  "run_mode": "full",
+  "n_samples": 128,
+  "batch_size": 32,
+  "max_new_tokens": 50,
+  "decoding_order": [
+    "red_list_logits",
+    "softmax_T",
+    "top_q_then_top_p(mask from pre-q cumsum)",
+    "renorm",
+    "end_tokens->EOS"
+  ],
+  "constrain_vocab": true,
+  "filter_bits": 49.0,
+  "max_words": 8,
+  "instruction": "Give the summary of a story in six or fewer words.",
+  "exemplar_sets": {
+    "base": [
+      "Multiple erasers banish innovation sparks",
+      "Hassled celebrity resists spaceship visit",
+      "fabulous doctor maintained patient dreams",
+      "television shoot overflows fruit boat capacity",
+      "Pavlov patronizes papaya pyramid king",
+      "courteous yeti plays quiet prodigy",
+      "Intelligent kitten programming laughter skyrocket",
+      "Aspiring scientists fight galactic ruin",
+      "Musician devil uses love potion for gain",
+      " High school alumni decipher terror notes",
+      "The doctor and her patient find true happiness",
+      "Corporate leaders make marketplace thrive",
+      "Neglected dance competition faces financial woes",
+      "Five tiny creatures battle mushroom menace",
+      "Paranoid robot battle leaves town smoldering"
+    ],
+    "rand": [
+      "central violate given super common former",
+      "steel effort sense prayer wander friend",
+      "driver middle letter anyway because clock",
+      "involve sustain crazy father heavily crazy",
+      "adapt unknown meaning expert except victim",
+      "check impose plate support defend yours",
+      "shall client shortly federal morning drink"
+    ],
+    "low": [
+      "A knight errant defeats wicked witch",
+      "Lost astronaut finds cozy cave dwelling",
+      "Hero saves city from villainous plot",
+      "Time traveler finds childhood innocence lost",
+      "Charming creature cleans up kitchen mess",
+      "Simpleton scientist struggles with quantum soup"
+    ],
+    "high": [
+      "intelligent fox guards sharp weapon secrets",
+      "core chef uncorks creative cooking show",
+      "Lost football finds unsuspecting totem lord",
+      "Kite rebels against mean classroom flowers",
+      "Freaked fish illuminate aquatic landscape diorama",
+      "rising steam belches colossal digital troll"
+    ]
+  },
+  "prompt_kinds": {
+    "direct": [
+      "base",
+      0,
+      "0"
+    ],
+    "fewshot_base": [
+      "base",
+      6,
+      "6"
+    ],
+    "fewshot_low": [
+      "low",
+      6,
+      "206"
+    ],
+    "fewshot_high": [
+      "high",
+      6,
+      "306"
+    ],
+    "fewshot_rand": [
+      "rand",
+      6,
+      "106"
+    ]
+  },
+  "dtype": "torch.float16",
+  "load_4bit_for_large": false,
+  "lexicon_size": 253787,
+  "torch": "2.11.0+cu130",
+  "transformers": "5.20.2",
+  "gpus": [
+    "Tesla T4",
+    "Tesla T4"
+  ]
+}

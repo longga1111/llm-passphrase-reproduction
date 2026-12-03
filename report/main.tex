@@ -1,0 +1,440 @@
+% Final report -- ACL template (acl.sty from https://github.com/acl-org/acl-style-files)
+\documentclass[11pt]{article}
+\usepackage[final]{acl}
+\usepackage{times}
+\usepackage{latexsym}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{microtype}
+\IfFileExists{inconsolata.sty}{\usepackage{inconsolata}}{}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{xcolor}
+\usepackage{xurl}
+\usepackage{enumitem}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+
+% ---- one place to change the repository link ----
+\newcommand{\repourl}{https://github.com/USERNAME/llm-passphrase-reproduction}
+
+\newcommand{\topq}{top-$q$}
+\newcommand{\Topq}{Top-$q$}
+\newcommand{\bits}{\,bits}
+\newcommand{\ci}[2]{{\scriptsize[#1,\,#2]}}
+\setlist{itemsep=1pt,topsep=2pt,parsep=0pt,leftmargin=*}
+
+\title{Reproducing \emph{LLM-Generated Passphrases That Are Secure and Easy\\to Remember}, and Testing Whether Small Models Suffice}
+
+\author{Tuan Minh Duong \and Duc Long Nguyen}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\citet{li-etal-2025-llm} propose generating passphrases with a language model and scoring each one by its self-information under the exact sampling distribution, raising that score with in-context examples and a new decoding rule, \topq{} truncation, that removes the most likely probability mass. We reproduce the paper's computational findings on Mistral-7B-Instruct and Llama-3-8B-Instruct with a faithful, batched port of the authors' code (2{,}944 generations, 128 per condition, two Tesla T4 GPUs). All three headline trends reproduce: prompts without examples collapse to near-zero information (Mistral's median is 0.9\bits{}); low-entropy examples cut information roughly in half (24.4 vs.\ 25.8\bits{} in the paper for Mistral; 22.0 vs.\ 22.4 for Llama-3); and \topq{} raises both bits and acceptance (Mistral: 59\%\,$\to$\,76\% accepted; paper: 52\%\,$\to$\,65\%). We then extend the study to three models under 4B parameters. Llama-3.2-3B matches or beats the 8B model (75\% vs.\ 66\% accepted at $q{=}0.35$) with 43\% of the memory and 2.3$\times$ the throughput, whereas Llama-3.2-1B inflates its scores with misspelled or run-on text and Qwen2.5-3B is too confident for \topq{} to rescue (at most 4\% accepted). Self-information therefore rewards randomness, not quality, and must be read together with filtering and failure analysis.
+\end{abstract}
+
+%=====================================================================
+\section{Introduction}
+\label{sec:intro}
+
+Machine-generated secrets are the safest option for authentication because their strength can be computed rather than guessed at: a passphrase of $k$ words drawn uniformly from a list of $V$ words carries exactly $k\log_2 V$ bits \citep{reinhold1995diceware,grassi2017nist}. Human-chosen secrets, by contrast, are heavily skewed toward predictable patterns \citep{bonneau2012science,komanduri2011passwords}. The cost of uniform generation is memorability: a string such as ``\emph{central violate given super common former}'' has no story to hang on to, so users resist adopting it.
+
+\citet{li-etal-2025-llm} (``the paper'') ask whether a language model can close this gap. A model can produce short, grammatical mini-stories such as ``\emph{courteous yeti plays quiet prodigy}'', and because the model defines an explicit distribution over token sequences, the self-information of each sampled phrase can be computed exactly \citep{shannon1948mathematical}. The paper's contributions are (i) using sequence self-information under the final, post-truncation sampling distribution as the security score; (ii) showing that in-context examples, especially ``high-entropy'' ones, raise that score; (iii) introducing \topq{} truncation, which deletes the \emph{top} $q$ of probability mass before sampling---the mirror image of top-$p$ \citep{holtzman2020curious}; (iv) steering topic and grammar via the prompt; and (v) small user studies of recall. Their target is 47\bits{} per accepted phrase, which they compare with five words from an 800-word list (48.2\bits{}).
+
+The motivation for reproducing this work is practical. The paper's claims rest on sampling from specific open-weight models with custom decoding code, so they are sensitive to tokenizers, precision and implementation details. And if the approach is to be deployed locally (a password manager should not send secrets to an API), it matters whether \emph{small} models that fit on commodity hardware behave like the 7--8B models in the paper.
+
+\paragraph{Our contributions.}
+\begin{enumerate}
+\item A faithful, batched, KV-cached port of the authors' sampler that runs every experiment on free Kaggle hardware and logs per-token bits, timing and memory for every generation (\S\ref{sec:setup}).
+\item A reproduction of the three computational findings we proposed to test---the effect of in-context examples, of example entropy, and of \topq{}---on Mistral-7B and Llama-3-8B, with bootstrap confidence intervals and a side-by-side comparison with the paper's numbers (\S\ref{sec:repro}).
+\item An extension to Llama-3.2-1B, Llama-3.2-3B and Qwen2.5-3B, with a uniform random-word baseline, a failure taxonomy, efficiency measurements and lexical analyses that expose where self-information and passphrase quality diverge (\S\ref{sec:ext}).
+\end{enumerate}
+We do not run human studies and do not reproduce the topic/grammar steering experiments; we also do not treat a high self-information score as a security proof (\S\ref{sec:limits}).
+
+%=====================================================================
+\section{Background}
+\label{sec:background}
+
+\paragraph{Self-information.} Given context $c$ (the prompt plus decoding settings) and a sampled sequence $w_{1:n}$ terminated by end-of-sequence, the paper scores
+\begin{equation}
+I(w_{1:n}) \;=\; -\sum_{i=1}^{n} \log_2 \tilde P(w_i \mid w_{<i}, c),
+\label{eq:info}
+\end{equation}
+where $\tilde P$ is the distribution actually sampled from, \emph{after} temperature, vocabulary restriction and truncation. Truncation therefore matters twice: it changes which tokens can be drawn and it changes the probabilities that are charged.
+
+\paragraph{Acceptance.} A phrase is \emph{accepted} if (a) $I\ge 49$\bits{}, (b) it has at most eight words, (c) every word is a correctly spelled English word, and (d) its only punctuation is apostrophes and hyphens. Filtering is a form of rejection sampling and reveals information to an attacker; if a fraction $a$ of outputs is accepted, the paper subtracts roughly $\log_2(1/a)$ bits. The 49-bit filter leaves room for this correction above the 47-bit target.
+
+\paragraph{\Topq{} truncation.} Sort the next-token probabilities in descending order with cumulative sum $C_j$. Tokens with $C_j<q$ are zeroed; the token at which $C_j$ first reaches $q$ loses only the remainder, so exactly $q$ of mass is removed; the top-$p$ mask is computed from the cumulative sum \emph{before} the \topq{} cut. The result is renormalised (Algorithm~\ref{alg:topq}, Appendix~\ref{app:alg}). For a distribution $[0.88,\dots]$ and $q=0.05$ the head drops to $0.83$. \Topq{} pushes the model off its most obvious continuation while top-$p$ still removes the incoherent tail.
+
+\paragraph{Prompt.} The few-shot template is a multi-turn chat in which each user turn says \emph{``Give the summary of a story in six or fewer words.''} and each assistant turn is an example passphrase; a final user turn asks for a new one.
+
+%=====================================================================
+\section{Related Work}
+\label{sec:related}
+
+\paragraph{Generated passwords and passphrases.} Diceware-style generation draws words uniformly from a fixed list, so its strength is exactly $k\log_2 V$ bits \citep{reinhold1995diceware}; guidance such as NIST SP~800-63B favours long, randomly generated secrets \citep{grassi2017nist}. Studies of real password corpora show that human choice concentrates on a small set of guesses, which is why measured guessing resistance falls far below naive estimates \citep{bonneau2012science,komanduri2011passwords}. Before LLMs, \citet{jagadeesh2021alice} generated sentence-like passphrases from a GPT-2 model trained on a familiar vocabulary to improve memorability. \citet{li-etal-2025-llm} differ in making the generator's own distribution the security measure and in adding decoding-time controls for it.
+
+\paragraph{Truncation sampling.} Most truncation rules remove the \emph{tail} of the next-token distribution to avoid degenerate text: top-$k$ \citep{fan-etal-2018-hierarchical}, top-$p$/nucleus \citep{holtzman2020curious}, $\eta$/$\epsilon$-sampling \citep{hewitt-etal-2022-truncation}, locally typical sampling \citep{meister-etal-2023-locally} and min-$p$ \citep{nguyen2024minp}. Typical sampling can also skip high-probability tokens, but with the goal of matching expected information content. \Topq{} instead removes a fixed amount of \emph{head} mass for the explicit purpose of raising information, and is combined with top-$p$ so that the tail stays cut.
+
+\paragraph{Diversity of tuned models.} Instruction tuning and preference optimisation are known to reduce output diversity relative to base models \citep{kirk2024understanding}. Our direct-prompt and Qwen results are instances of this effect in a setting where diversity is the whole objective.
+
+%=====================================================================
+\section{Experimental Setup}
+\label{sec:setup}
+
+\subsection{Models}
+Table~\ref{tab:models} lists the five instruction-tuned models. The two reproduction models are the ones the paper analyses most closely \citep{jiang2023mistral,dubey2024llama3}. The extension models are the two smallest Llama-3.2 releases \citep{meta2024llama32}, which share Llama-3's 128k tokenizer, and Qwen2.5-3B \citep{qwen2025qwen25}, which adds a second model family at the 3B scale. All weights were pinned to fixed Hugging Face commits (Appendix~\ref{app:env}) and run in fp16 without quantisation.
+
+\begin{table}[t]
+\centering\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}llrr@{}}
+\toprule
+Model & Role & Params & Vocab \\
+\midrule
+Mistral-7B-Instruct-v0.2 & reproduction & 7.2B & 32k \\
+Meta-Llama-3-8B-Instruct & reproduction & 8.0B & 128k \\
+Llama-3.2-3B-Instruct & extension & 3.2B & 128k \\
+Llama-3.2-1B-Instruct & extension & 1.2B & 128k \\
+Qwen2.5-3B-Instruct & extension & 3.1B & 152k \\
+\bottomrule
+\end{tabular}
+\caption{Models. No model is fine-tuned; there is no training data. ``Data'' consists of the prompts and exemplar sets released with the authors' code.}
+\label{tab:models}
+\end{table}
+
+\subsection{Prompts and conditions}
+We copied the instruction and all exemplar sets from the authors' \texttt{prompt\_manager.py}. Four prompt types are used: \emph{direct} (the instruction only, \texttt{--in\_prompt 0}), \emph{base} (six of the authors' example passphrases, \texttt{6}), \emph{low-entropy} (six examples the authors chose for being predictable, \texttt{206}) and \emph{high-entropy} (six examples chosen for being surprising, \texttt{306}). Table~\ref{tab:conds} lists the experiments. R1 and R2 use plain sampling (T$=$1.0, top-$p{=}1$) as in the paper's exemplar study; R3 uses T$=$1.2 and top-$p{=}0.95$, the paper's recommended setting for Mistral, with $q\in\{0,0.20,0.35\}$. Every condition has 128 samples; a 32-sample pilot preceded the full run. In total we drew $2\times(4{+}3)\times128 + 3\times3\times128 = 2{,}944$ generations, plus 128 uniform baseline phrases.
+
+\begin{table}[t]
+\centering\small
+\setlength{\tabcolsep}{2.8pt}
+\begin{tabular}{@{}lllll@{}}
+\toprule
+Exp. & Prompt & T & top-$p$ & $q$ \\
+\midrule
+R1 & direct vs.\ base & 1.0 & 1.0 & 0 \\
+R2 & low- vs.\ high-entropy & 1.0 & 1.0 & 0 \\
+R3 & base & 1.2 & 0.95 & 0, .20, .35 \\
+\midrule
+Ext. & base (3 small models) & 1.2 & 0.95 & 0, .20, .35 \\
+Uniform & 4 random dictionary words & -- & -- & -- \\
+\bottomrule
+\end{tabular}
+\caption{Experimental conditions. R1--R3 use Mistral-7B and Llama-3-8B; R3's settings are reused for the extension.}
+\label{tab:conds}
+\end{table}
+
+\subsection{Decoding implementation}
+We ported the authors' sampler (\texttt{main\_sample.py}, \texttt{pw\_utils.py}, \texttt{main\_create\_red\_list.py}) into a single Kaggle notebook. Each decoding step (i) sets the logits of \emph{red-listed} tokens to $-\infty$; (ii) applies a softmax at temperature T; (iii) applies \topq{} and then top-$p$; (iv) renormalises and samples; and (v) maps any sampled \emph{end token} to EOS. A token is green if its surface form (with the \texttt{\_}/\texttt{\.G} prefix removed) uses only letters, space, apostrophe and hyphen, or one of the end characters \texttt{.\,!\,?\,\textbackslash n}; green tokens containing an end character are end tokens, and the bits charged for one are $-\log_2\sum_{e}\tilde P(e)$ over all end tokens. EOS bits count toward the total, and generation stops after 50 tokens.
+
+Our main engineering change is a batched sampler with a shared prompt and a KV cache \citep{pope2023efficiently}, computing logits only at the last position; the original re-encodes the whole sequence at every step. This is mathematically equivalent and made it feasible to hold Llama-3's 128k-entry logits for 32 samples on a T4. A unit test on 3{,}200 random distributions checks that our \topq{} output is a valid distribution with exactly the intended mass removed. We also clamp the truncated probabilities to be non-negative: floating-point rounding in the cumulative-sum subtraction occasionally produced values near $-10^{-8}$ that crashed \texttt{torch.multinomial} with a device-side assert. Experiments used PyTorch and Transformers \citep{paszke2019pytorch,wolf-etal-2020-transformers}.
+
+\paragraph{Deviations from the original.} (1) KV-cache decoding (equivalent up to numerics). (2) Softmax and truncation in fp32. (3) Llama-3-8B in fp16 rather than bf16, because the T4 lacks fast bf16. (4) Added special tokens beyond \texttt{vocab\_size} (except EOS) are red-listed; the original never visits them. (5) The repository ships no dictionary, so we use NLTK \texttt{words} $\cup$ WordNet lemmas, 253{,}787 entries \citep{bird2009nltk,miller1995wordnet}; hyphenated parts are checked separately and possessive \emph{'s} is stripped. (6) The vocabulary restriction is on in \emph{every} condition; the paper's exemplar study (its Section~5) did not use it. We also keep one quirk of the original: when an end token is sampled, EOS's own mass is not included in the charged probability, so bits are very slightly overstated.
+
+\paragraph{Validation.} Besides the \topq{} unit test, we check the logs for internal consistency: across all 2{,}944 generations the stored phrase score equals the sum of its logged per-token bits to within $4\times10^{-4}$\bits{} (the rounding of the logged values). We also inspected per-token traces by hand (e.g.\ Table~\ref{tab:examples}) to confirm that subword continuations, end tokens and EOS are charged as in the original code.
+
+\subsection{Metrics}
+For each condition we report mean and median $I$, the fraction $\ge49$\bits{}, dictionary validity, acceptance rate $a$, the median rejection-corrected score $I-\log_2(1/a)$ of accepted phrases, the duplicate rate, decoding failures (empty output, no EOS within 50 tokens, or degenerate repetition), seconds per accepted phrase and peak GPU memory. Intervals are 95\% percentile bootstraps over 2{,}000 resamples \citep{efron1994bootstrap}. Each non-accepted output is assigned one failure cause in priority order: decoding failures first, then too-few-bits, non-dictionary word, and too many words. As a transparent reference we sample four words uniformly from the 29.5k WordNet lemmas of 3--8 lowercase letters that also appear in NLTK \texttt{words}: $4\times14.85=59.4$\bits{} exactly.
+
+%=====================================================================
+\section{Reproduced Results}
+\label{sec:repro}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/r1r2_bits.pdf}
+\caption{R1/R2: mean self-information by prompt type (T$=$1.0, top-$p{=}1$). Filled markers: ours, with 95\% bootstrap CIs. Hollow markers: the paper's Table~9. The paper does not report the direct-prompt condition.}
+\label{fig:r1r2}
+\end{figure}
+
+\begin{table}[t]
+\centering\small
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}llrrrr@{}}
+\toprule
+& & \multicolumn{2}{c}{Mean bits} & & \\
+\cmidrule(lr){3-4}
+Model & Prompt & Ours \ci{95\%}{CI} & Paper & Med. & Acc. \\
+\midrule
+\multirow{4}{*}{Mistral} & Direct & 4.3 \ci{3.4}{5.3} & -- & 0.9 & 0\% \\
+& Low & 24.4 \ci{22.9}{25.9} & 25.8 & 23.2 & 0\% \\
+& Base & 49.0 \ci{46.3}{52.2} & 55.1 & 47.7 & 41\% \\
+& High & 51.9 \ci{50.2}{53.6} & 53.3 & 50.5 & 49\% \\
+\midrule
+\multirow{4}{*}{Llama-3} & Direct & 12.6 \ci{11.5}{13.8} & -- & 11.6 & 0\% \\
+& Low & 22.0 \ci{20.5}{23.6} & 22.4 & 20.1 & 1\% \\
+& Base & 36.9 \ci{35.2}{38.7} & 35.8 & 36.1 & 9\% \\
+& High & 34.2 \ci{32.4}{36.1} & 35.0 & 34.1 & 8\% \\
+\bottomrule
+\end{tabular}
+\caption{R1/R2 at T$=$1.0, top-$p{=}1$ (128 samples each). ``Paper'' is \citet{li-etal-2025-llm}, Table 9.}
+\label{tab:r1r2}
+\end{table}
+
+\subsection{R1: examples prevent mode collapse}
+Without examples both models collapse onto a handful of stock answers (Figure~\ref{fig:r1r2}, Table~\ref{tab:r1r2}). Mistral returned ``\emph{Boy meets girl}'' 66 times and ``\emph{Boy meets dog}'' 12 times out of 128, a duplicate rate of 0.80 and a median of 0.9\bits{}; Llama-3's most common answer (``\emph{Girl finds magic in old book}'') appeared 8 times, with a 0.15 duplicate rate and a 12.6-bit mean. The collapse is visible already in the first word: 94 of Mistral's 128 direct answers begin with ``\emph{Boy}'', and 84 of Llama-3's begin with ``\emph{Girl}'' or ``\emph{Boy}''. Six base examples raise Mistral to 49.0\bits{} and Llama-3 to 36.9\bits{}. Interestingly, the information comes from conditioning, not copying: only 0.4\% (Mistral) and 0.9\% (Llama-3) of output words appear in the six examples (Table~\ref{tab:lex}).
+
+\subsection{R2: exemplar entropy transfers}
+The paper's most precise quantitative finding reproduces closely. Low-entropy examples give 24.4\bits{} on Mistral (paper 25.8) and 22.0 on Llama-3 (paper 22.4); all four of the paper's low- and high-entropy values lie inside our 95\% intervals. High-entropy examples give roughly the same mean as the base examples, as in the paper: on Mistral they are 2.9\bits{} higher (paper: 1.8 lower), and on Llama-3 they are 2.7\bits{} lower (paper: 0.8 lower). Both differences are inside the noise of 128 samples. The practical gain of the high-entropy set on Mistral is a tighter distribution: 56\% of samples clear 49\bits{} versus 45\% with the base set. Our largest gap is Mistral's base prompt (49.0 vs.\ 55.1), which may come from the vocabulary restriction we left on (it removes digits and most punctuation, which can occasionally add many bits) and from numerical precision.
+
+Llama-3 is consistently less random than Mistral under identical prompts, and its outputs are shorter in tokens: 1.5 tokens per word vs.\ 2.0 for Mistral's 32k vocabulary. We find, however, that subword continuations carry little information: 88--96\% of the bits are spent on word-initial tokens in every few-shot condition of every model (Table~\ref{tab:lex}). The gap between the two models is therefore about which \emph{words} they choose, not about tokenisation.
+
+\subsection{R3: \topq{} raises bits and acceptance}
+
+\begin{table}[t]
+\centering\small
+\setlength{\tabcolsep}{2.6pt}
+\begin{tabular}{@{}lcrrrrr@{}}
+\toprule
+& & & & & \multicolumn{2}{c}{Accepted} \\
+\cmidrule(l){6-7}
+Model & $q$ & Mean bits & $\ge$49 & Dict. & Ours & Paper \\
+\midrule
+\multirow{3}{*}{Mistral} & 0 & 53.3 \ci{51.6}{55.0} & 67\% & 89\% & 59\% & 52\% \\
+& .20 & 58.0 \ci{55.9}{60.0} & 78\% & 91\% & 70\% & 66\% \\
+& .35 & 60.7 \ci{59.0}{62.4} & 87\% & 89\% & 76\% & 65\% \\
+\midrule
+\multirow{3}{*}{Llama-3} & 0 & 44.9 \ci{43.0}{46.8} & 34\% & 95\% & 29\% & 38\% \\
+& .20 & 49.8 \ci{48.0}{51.8} & 51\% & 91\% & 44\% & 42\% \\
+& .35 & 54.5 \ci{52.9}{56.0} & 73\% & 90\% & 66\% & 52\% \\
+\bottomrule
+\end{tabular}
+\caption{R3 at T$=$1.2, top-$p{=}0.95$. ``Paper'' is the fraction meeting all criteria in \citet{li-etal-2025-llm}'s appendix tables at the same T and top-$p$. Acceptance 95\% CIs are about $\pm$8 points (Figure~\ref{fig:acc}).}
+\label{tab:r3}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/topq_acceptance.pdf}
+\caption{Acceptance rate vs.\ $q$ (T$=$1.2, top-$p{=}0.95$) with 95\% bootstrap bands. Hollow markers on dotted lines: the paper's values for the two reproduction models.}
+\label{fig:acc}
+\end{figure}
+
+\Topq{} raises information monotonically for both models (Table~\ref{tab:r3}): Mistral goes from 53.3 to 60.7\bits{} and Llama-3 from 44.9 to 54.5\bits{} as $q$ goes from 0 to 0.35, mirroring the paper's increasing trend at T$=$1.0 (Mistral 43.4$\to$49.5, Llama-3 32.7$\to$41.6). Acceptance rises with it (Figure~\ref{fig:acc}). The paper's value lies inside our 95\% CI in three of six cells, our acceptance is lower than the paper's only for Llama-3 at $q{=}0$, and \emph{higher} than the paper at $q=0.35$ for both models (Mistral 76\% vs.\ 65\%, Llama-3 66\% vs.\ 52\%). The paper reports a plateau for Mistral between $q=0.20$ and $0.35$ that we do not see; given the CI width this is weak evidence either way. Our Llama-3 result at T$=$1.2 (66\%) also exceeds the paper's best Llama-3 setting at T$=$1.4 (59\%).
+
+The price of \topq{} is a small loss in spelling: Llama-3's dictionary validity falls from 95\% to 90\% as the sampler is pushed toward rare subword continuations (``\emph{brooding jewelerr harbors nostalgia past}'', 70.3\bits{}, rejected). The rejection correction is modest for these models: the median corrected score of accepted Mistral phrases is 61.6\bits{} at $q{=}0.35$ (Llama-3: 56.0), well above the 47-bit target.
+
+\paragraph{Verdict.} All three computational claims we set out to test reproduce in direction and, for R2, in magnitude. Absolute values differ by up to six bits, with plausible causes in the vocabulary constraint, precision and dictionary.
+
+%=====================================================================
+\section{Extension: Do Small Models Suffice?}
+\label{sec:ext}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/topq_bits.pdf}
+\caption{Distribution of self-information under \topq{} (T$=$1.2, top-$p{=}0.95$, 128 samples per box). Dashed: 49-bit filter. Dotted: uniform four-word baseline (59.4\bits{}). The y-axis is clipped at 139\bits{}; ``$+n$'' counts clipped Llama-3.2-1B outputs, which reach about 700\bits{}.}
+\label{fig:bits}
+\end{figure*}
+
+\begin{table*}[t]
+\centering\footnotesize
+\setlength{\tabcolsep}{3.2pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lrrrrrrrrr@{}}
+\toprule
+Model ($q{=}0.35$) & Mean bits & Median & Accepted & Adj.\ median & Dict.\ valid & Decode fail & Peak mem. & Acc./min & Acc.\ $q{=}0/.20/.35$ \\
+\midrule
+Mistral-7B & 60.7 \ci{59.0}{62.4} & 61.4 & 76\% & 61.6 & 89\% & 0\% & 16.2 GB$^*$ & 189 & 59 / 70 / 76\% \\
+Llama-3-8B & 54.5 \ci{52.9}{56.0} & 54.0 & 66\% & 56.0 & 90\% & 0\% & 17.7 GB$^*$ & 161 & 29 / 44 / 66\% \\
+Llama-3.2-3B & 67.1 \ci{65.0}{69.2} & 65.9 & 75\% & 64.8 & 82\% & 0\% & 7.7 GB & 364 & 59 / 81 / 75\% \\
+Llama-3.2-1B & 115.2 \ci{91.5}{143.3} & 76.5 & 71\% & 70.8 & 72\% & 5\% & 3.3 GB & 347 & 73 / 77 / 71\% \\
+Qwen2.5-3B & 32.2 \ci{30.8}{33.7} & 30.9 & 4\% & 45.9 & 95\% & 0\% & 6.6 GB & 21 & 1 / 2 / 4\% \\
+\midrule
+Uniform 4 words & 59.4 & 59.4 & 100\% & 59.4 & 100\% & -- & -- & -- & -- \\
+\bottomrule
+\end{tabular}}
+\caption{Extension results at T$=$1.2, top-$p{=}0.95$, $q{=}0.35$. ``Adj.\ median'' is the median of $I-\log_2(1/a)$ over accepted phrases. $^*$Summed over two T4s (model split with \texttt{device\_map="auto"}). Acc./min = accepted phrases per minute of sampling at batch size 32. Last column: acceptance across $q$.}
+\label{tab:ext}
+\end{table*}
+
+\paragraph{Question.} Can a sub-4B instruction-tuned model reproduce the favourable trends of the 7--8B models with less memory and compute? We run the R3 grid on Llama-3.2-1B, Llama-3.2-3B and Qwen2.5-3B with the same template and red-list rules, and compare against both reproduction models and the uniform baseline (Figures~\ref{fig:bits}--\ref{fig:eff}, Table~\ref{tab:ext}).
+
+\paragraph{Llama-3.2-3B is the best trade-off.} The 3B model is \emph{more} random than its 8B sibling at every $q$ (53.9$\to$67.1\bits{}) and accepts 75\% of its outputs at $q{=}0.35$---indistinguishable from Mistral-7B and above Llama-3-8B (66\%), using 7.7\,GB on one GPU instead of 17.7\,GB across two and producing 364 accepted phrases per minute instead of 161 (Figure~\ref{fig:eff}). Unlike the larger models, however, its acceptance peaks at $q{=}0.20$ (81\%) and then drops because dictionary validity falls from 94\% to 82\%: at $q{=}0.35$ the cut begins to remove so much mass that the model spells words it does not really know. For this model, $q{=}0.20$ is the better setting. Accepted outputs remain recognisable mini-stories (``\emph{Predator strangely elects grammar editor}'', 56.7\bits{}).
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/outcomes.pdf}
+\caption{Outcome of each output at $q{=}0.35$; numbers are percentages $\ge$7\%. Causes are assigned in priority order (decoding failure, too few bits, non-dictionary, $>$8 words).}
+\label{fig:outcomes}
+\end{figure}
+
+\paragraph{Llama-3.2-1B: high bits, low quality.} The 1B model posts the highest scores of any model (median 76.5\bits{}; mean 115.2) and a respectable 71\% acceptance. But Figure~\ref{fig:outcomes} shows how it gets there: 22\% of its outputs contain a non-dictionary word and 5\% never emit EOS within 50 tokens, running to as much as $\sim$700\bits{} of fused gibberish (``\emph{Spasulous Egyptian cookbook pancakes vocabulary buzz summons helpers timesguest\ldots}''). Its phrases also grow longer as $q$ increases (5.7$\to$8.0 words on average), so much of its extra information is simply extra words, and its accepted outputs are frequently ungrammatical word lists (``\emph{Gifted nutria music obliviously toasts noon}'', 84.7\bits{}). The mean--median gap is the signature of this failure: when a model loses control, self-information keeps rising.
+
+\paragraph{Qwen2.5-3B: too confident to sample from.} Qwen sits at the opposite extreme. Its outputs are fluent and 95\% dictionary-valid, but with a median of 25.9--30.9\bits{} it accepts at most 4\% of them, and even \topq{} at 0.35 moves the mean by fewer than six bits. It returns many variants of the same plot (``\emph{Determined cat outsmarts greedy rat}'', 25.5\bits{}), and its lexical type--token ratio at $q{=}0$ (0.67) is the lowest of any model's \topq{} condition (Table~\ref{tab:lex}). The low acceptance has a security consequence: the rejection correction $\log_2(1/0.04)\approx4.6$\bits{} drags the median accepted phrase to 45.9\bits{}, \emph{below} the 47-bit target. So a model with low acceptance is not just slow; filtering it erodes the guarantee it was filtered for. Possible causes include Qwen's default system prompt, which its chat template inserts, and stronger preference tuning; disentangling these is left to future work. Model family and tuning matter at least as much as parameter count.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/efficiency.pdf}
+\caption{Efficiency at $q{=}0.35$: peak GPU memory vs.\ accepted phrases per minute of sampling (batch 32). Memory for the 7--8B models is summed over two T4s.}
+\label{fig:eff}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/bits_by_position.pdf}
+\caption{Mean bits contributed by each of the first six words (summing subword tokens), for phrases that ended with EOS. Dotted: 14.85\bits{} per word for the uniform baseline.}
+\label{fig:pos}
+\end{figure}
+
+\paragraph{Where do the bits come from?} Figure~\ref{fig:pos} decomposes each phrase into per-word contributions. For every model the first word is the most surprising (11--15\bits{} for the Llama and Mistral models), and later words settle at 8--13\bits{} as the story constrains them. \Topq{} acts mostly \emph{after} the opening: for Llama-3-8B, going from $q{=}0$ to $0.35$ adds 0.6\bits{} to the first word but 1.7--2.4\bits{} to each of words 2--5, which is why its acceptance improves so sharply. Qwen2.5-3B is flat at 4--6\bits{} per word after the first, so no single position can be pushed above the threshold; even its opening word is concentrated (``\emph{Ghost}'' starts 27 of 128 phrases at $q{=}0$). Mistral also pays about 1 bit for its end token, versus 0.2--0.3 for the Llama-3 models, consistent with its outputs being longer in tokens and less certain about where to stop.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/security_after_filter.pdf}
+\caption{Security after filtering: median rejection-corrected bits of accepted phrases vs.\ acceptance rate, for $q=0,0.20,0.35$ (arrows show increasing $q$).}
+\label{fig:filter}
+\end{figure}
+
+\paragraph{Security after filtering.} Figure~\ref{fig:filter} combines the two quantities a deployment cares about: how often a sample is usable and how strong the usable ones are once the cost of rejection is subtracted. For Mistral-7B and Llama-3-8B, increasing $q$ moves every point up \emph{and} to the right, so \topq{} improves both at once---there is no trade-off to tune within this range. Llama-3.2-3B gains strength but loses acceptance after $q{=}0.20$, and Llama-3.2-1B loses acceptance while its median keeps rising because of its long, misspelled outputs. Qwen2.5-3B is the only model whose accepted phrases fall below the 47-bit target after correction.
+
+\begin{table}[t]
+\centering\small
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}llrrrr@{}}
+\toprule
+Model & Cond. & Bits/word & TTR & Init.\ share & Copy \\
+\midrule
+Mistral & direct & 0.3 & .15 & .93 & .000 \\
+Mistral & base & 8.3 & .83 & .88 & .004 \\
+Mistral & low & 3.8 & .48 & .91 & .048 \\
+Mistral & $q{=}.35$ & 10.4 & .92 & .88 & .003 \\
+Llama-3 & direct & 1.9 & .24 & .99 & .004 \\
+Llama-3 & base & 7.1 & .69 & .93 & .009 \\
+Llama-3 & low & 3.4 & .49 & .94 & .065 \\
+Llama-3 & $q{=}.35$ & 10.2 & .91 & .93 & .003 \\
+L-3.2-3B & $q{=}.35$ & 12.3 & .94 & .92 & .007 \\
+L-3.2-1B & $q{=}.35$ & 13.3 & .97 & .91 & .010 \\
+Qwen-3B & $q{=}0$ & 5.2 & .67 & .92 & .006 \\
+Qwen-3B & $q{=}.35$ & 6.4 & .76 & .91 & .003 \\
+Uniform & -- & 14.85 & -- & -- & -- \\
+\bottomrule
+\end{tabular}
+\caption{Lexical statistics (outputs that ended with EOS). Bits/word: median $I$ divided by word count. TTR: distinct words / total words across the 128 outputs. Init.\ share: fraction of bits on word-initial tokens. Copy: fraction of output words that appear in the prompt's examples.}
+\label{tab:lex}
+\end{table}
+
+\paragraph{How close are the models to uniform?} The uniform baseline supplies 14.85 bits per word. The best LLM setting, Llama-3.2-1B aside, delivers 10.2--12.3 median bits per word at $q{=}0.35$ (Mistral 10.4, Llama-3-8B 10.2, Llama-3.2-3B 12.3), i.e.\ 69--83\% of the uniform rate (Table~\ref{tab:lex}). LLM passphrases therefore need roughly one extra word to match the uniform baseline's strength; that is the price of narrative structure, and whether it buys memorability is the human-study question we leave open. On a 16\,GB T4, Llama-3.2-3B produces this at under 0.2 seconds per accepted phrase, fast enough for interactive use.
+
+%=====================================================================
+\section{Discussion and Limitations}
+\label{sec:limits}
+
+\paragraph{What the score measures.} Self-information is a property of one sample under the model's own distribution. It is neither a lower bound on min-entropy nor a guarantee against an optimal guesser, who would enumerate the most probable phrases first. Our 1B results illustrate the gap from the other side: bits go up whenever the model loses control. Any deployment would need to pair the score with the filters, a failure audit and an analysis of the minimum-probability outputs.
+
+\paragraph{Rejection correction is approximate.} $I-\log_2(1/a)$ treats the measured acceptance rate as the true acceptance probability for that exact prompt and setting. With 128 samples the rate itself is uncertain by about $\pm8$ points; for low-acceptance models like Qwen that uncertainty is large relative to the correction.
+
+\paragraph{Practical recommendations.} (1) Tune $q$ per model: the best value was $0.35$ for the 7--8B models but $0.20$ for Llama-3.2-3B. (2) Report the median and the failure breakdown alongside the mean, since run-on outputs dominate the mean for weak models. (3) Treat acceptance as a security parameter, not only a cost, because the rejection correction grows as acceptance falls. (4) Prefer a well-calibrated 3B model over a larger one when hardware is limited; size is a poor predictor of behaviour here.
+
+\paragraph{Threats to validity.} We used a single seed set and 128 samples per condition, so contrasts within a few bits (e.g.\ base vs.\ high-entropy examples) are not resolved. The vocabulary restriction, fp16, and our NLTK/WordNet dictionary all differ from the paper's settings. Peak memory is cumulative within a model's run, and throughput excludes model loading. Our manual coherence audit of 30 outputs per model was exported but not completed, so coherence claims in \S\ref{sec:ext} are qualitative.
+
+\paragraph{Future work.} The most direct follow-ups are to rerun R1/R2 without the vocabulary restriction to match the paper's exemplar study exactly, to evaluate Llama-3-8B at T$=$1.4 as the paper recommends, to add seeds to narrow the intervals, to finish the coherence audit and report a ``coherent and accepted'' rate per model, and to test whether removing Qwen's default system prompt restores its diversity.
+
+
+%=====================================================================
+\section{Resources}
+\label{sec:resources}
+All experiments ran on a free Kaggle notebook with two NVIDIA Tesla T4 GPUs (16\,GB each), fp16, no quantisation, PyTorch 2.11 and Transformers 5.20. Small models used one GPU; the 7--8B models were split across both. Pure sampling for all 2{,}944 generations took 8.5 minutes of wall-clock time (Mistral 3.3, Llama-3-8B 3.1, the three small models 2.1); the remainder of the single session was spent on model downloads, building one red list per tokenizer and analysis. No paid API was used.
+
+%=====================================================================
+\section{Code}
+\label{sec:code}
+Our code is at \url{\repourl}. The repository contains the Kaggle notebook that runs every experiment (the ported sampler, red-list construction, all conditions, metrics and the manual-audit export), the script that generates the notebook, the analysis scripts that regenerate every figure and table in this report from the logged \texttt{.jsonl} outputs without a GPU, and our raw results. The README gives step-by-step instructions, including the Hugging Face licence prerequisites for Llama models and how to resume across Kaggle sessions. The authors' code is credited and used as the reference implementation; our sampler is a separate, batched re-implementation that is unit-tested against it.
+
+\section*{Acknowledgments}
+We thank \citet{li-etal-2025-llm} for releasing their code and prompts.
+
+\bibliography{custom}
+
+\appendix
+
+\section{\Topq{} as Implemented}
+\label{app:alg}
+\begin{algorithm}[h]
+\small
+\caption{One sampling step (after the red list)}
+\label{alg:topq}
+\begin{algorithmic}[1]
+\State $p \gets \mathrm{softmax}(z/T)$ \Comment{fp32}
+\State sort $p$ descending; $C_j \gets \sum_{k\le j} p_k$
+\State $m_p \gets [\,C_j - p_j > p_{\text{top}}\,]$ \Comment{pre-$q$ cumsum}
+\State $p_j \gets 0$ for all $j$ with $C_j < q$
+\State $j^\star \gets \min\{j: C_j \ge q\}$; $p_{j^\star} \gets C_{j^\star} - q$
+\State $p_j \gets 0$ where $m_p$; $p \gets \max(p,0)$; $p \gets p/\sum p$
+\State sample $w\sim p$; charge $-\log_2 p_w$
+\State \textbf{if} $w$ is an end token \textbf{then} $w\gets$ EOS, charge $-\log_2\sum_{e\in\text{end}} p_e$
+\end{algorithmic}
+\end{algorithm}
+
+\section{Additional Results}
+\label{app:lex}
+
+
+
+\begin{table}[h]
+\centering\small
+\setlength{\tabcolsep}{2.5pt}
+\begin{tabular}{@{}llrrrrrr@{}}
+\toprule
+Model & Cond. & Acc. & NoEOS & Rep. & Low & Dict & Long \\
+\midrule
+Mistral & direct & 0 & 0 & 1 & 121 & 3 & 3 \\
+Mistral & base & 53 & 1 & 0 & 67 & 7 & 0 \\
+Mistral & low & 0 & 0 & 0 & 123 & 4 & 1 \\
+Mistral & high & 61 & 0 & 2 & 48 & 12 & 5 \\
+Mistral & $q{=}0$ & 73 & 0 & 2 & 39 & 14 & 0 \\
+Mistral & $q{=}.20$ & 89 & 0 & 0 & 27 & 12 & 0 \\
+Mistral & $q{=}.35$ & 96 & 0 & 2 & 15 & 14 & 1 \\
+Llama-3 & direct & 0 & 0 & 3 & 124 & 1 & 0 \\
+Llama-3 & base & 11 & 0 & 0 & 111 & 6 & 0 \\
+Llama-3 & low & 1 & 0 & 0 & 123 & 4 & 0 \\
+Llama-3 & high & 10 & 0 & 0 & 114 & 4 & 0 \\
+Llama-3 & $q{=}0$ & 37 & 0 & 0 & 84 & 7 & 0 \\
+Llama-3 & $q{=}.20$ & 56 & 0 & 0 & 60 & 12 & 0 \\
+Llama-3 & $q{=}.35$ & 84 & 0 & 0 & 31 & 13 & 0 \\
+L-3.2-3B & $q{=}0$ & 74 & 0 & 2 & 46 & 6 & 0 \\
+L-3.2-3B & $q{=}.20$ & 103 & 0 & 1 & 16 & 8 & 0 \\
+L-3.2-3B & $q{=}.35$ & 96 & 0 & 1 & 9 & 22 & 0 \\
+L-3.2-1B & $q{=}0$ & 92 & 1 & 2 & 4 & 29 & 0 \\
+L-3.2-1B & $q{=}.20$ & 99 & 5 & 0 & 0 & 23 & 1 \\
+L-3.2-1B & $q{=}.35$ & 91 & 7 & 0 & 1 & 28 & 1 \\
+Qwen-3B & $q{=}0$ & 0 & 0 & 4 & 120 & 4 & 0 \\
+Qwen-3B & $q{=}.20$ & 2 & 0 & 8 & 113 & 5 & 0 \\
+Qwen-3B & $q{=}.35$ & 5 & 0 & 5 & 111 & 7 & 0 \\
+\bottomrule
+\end{tabular}
+\caption{Outcome counts out of 128 (priority order: no EOS, repetition, too few bits, non-dictionary, $>$8 words). Because a repetitive but otherwise valid phrase counts as ``Rep.'', ``Acc.'' can be one or two below the acceptance rate in the main tables.}
+\label{tab:outcomes}
+\end{table}
+
+\begin{table}[h]
+\centering\small
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}p{0.62\columnwidth}rl@{}}
+\toprule
+Output ($q{=}0.35$) & Bits & Outcome \\
+\midrule
+\emph{professor deciphers captive bounty blueprints} (Mistral) & 61.6 & accepted \\
+\emph{snowbound hunter traces secret shivering rhymes} (Mistral) & 62.1 & accepted \\
+\emph{Cautious pirate taps iceberg legacy} (Llama-3) & 43.1 & low bits \\
+\emph{brooding jewelerr harbors nostalgia past} (Llama-3) & 70.3 & non-dict. \\
+\emph{Predator strangely elects grammar editor} (L-3.2-3B) & 56.7 & accepted \\
+\emph{Gifted nutria music obliviously toasts noon} (L-3.2-1B) & 84.7 & accepted \\
+\emph{Determined cat outsmarts greedy rat} (Qwen) & 25.5 & low bits \\
+\bottomrule
+\end{tabular}
+\caption{Example outputs. Per-token bits for the first row: \emph{professor} 9.4, \emph{deciphers} 7.7, \emph{captive} 13.6, \emph{bounty} 16.7, \emph{blueprints} 13.8, end token 0.4.}
+\label{tab:examples}
+\end{table}
+
+\section{Environment and Reproducibility}
+\label{app:env}
+Model commits: Mistral-7B-Instruct-v0.2 \texttt{63a8b08}, Meta-Llama-3-8B-Instruct \texttt{8afb486}, Llama-3.2-1B-Instruct \texttt{9213176}, Llama-3.2-3B-Instruct \texttt{0cb88a4}, Qwen2.5-3B-Instruct \texttt{aa8e725}. Batch size 32, at most 50 new tokens, base seed 100 with per-batch seeds derived from it by hashing. Every generation is logged with its prompt, seed, decoding parameters, token ids, per-token bits, finish reason, timing and peak memory; conditions are written to separate \texttt{.jsonl} files so an interrupted run resumes without recomputing finished conditions.
+
+\end{document}
